@@ -3,12 +3,13 @@ from llm import gemini_llm
 from sklearn.model_selection import train_test_split
 from sklearn.preprocessing import StandardScaler, MinMaxScaler
 from registry import MODEL_REGISTRY
-from helping_function import detect_outliers, percentage_of_outliers
+from helping_function import detect_outliers, percentage_of_outliers, compute_outlier_bounds
 from data_cleaning_functions import *
 from sklearn.preprocessing import StandardScaler, RobustScaler, MinMaxScaler, MaxAbsScaler, PowerTransformer, QuantileTransformer
 from state import State
 import pandas as pd
 import re
+from sklearn.feature_extraction.text import TfidfVectorizer, CountVectorizer
 
 def choosing_target_column(state: State) ->dict:
     pass
@@ -542,7 +543,7 @@ def transform_numeric_distribution(state: State) -> dict:
 
         for col in step.columns_affected or []:
             if col in fitted_transforms or col in skipped:
-                continue  # first step for a column wins
+                continue  
 
             if method not in SUPPORTED_DISTRIBUTION_METHODS:
                 skipped[col] = f"unsupported method '{step.method}', supported: {sorted(SUPPORTED_DISTRIBUTION_METHODS)}"
@@ -577,7 +578,7 @@ def transform_numeric_distribution(state: State) -> dict:
                 transformed = np.log1p(series)
             elif method == "sqrt":
                 transformed = np.sqrt(series)
-            else:  # yeo_johnson
+            else:  
                 transformer = PowerTransformer(method="yeo-johnson", standardize=False)  # scaling is a separate node
                 transformed = pd.Series(
                     transformer.fit_transform(series.to_frame()).ravel(),
@@ -613,5 +614,516 @@ def transform_numeric_distribution(state: State) -> dict:
         "skipped_transform_numeric": skipped,
     }
 
+
+#********************************************************************OUTLIER HANDLING**********************************************************************
+
+SUPPORTED_OUTLIER_METHODS = {"winsorize", "clip"}
+OUTLIER_TYPES = {"numeric_continuous", "numeric_discrete"}
+
+
+def handle_outliers(state: State) -> dict:
+    X_train: pd.DataFrame = state["X_train"].copy()
+
+    plan = state.get("plan")
+    steps = plan.preprocessing_steps if plan else []
+
+    registry = state.get("column_registry")
+    semantic_type = {c.name: c.semantic_type for c in registry.columns} if registry else {}
+
+    outlier_bounds_map: dict[str, dict] = {}   
+    report, skipped = [], {}
+
+    for step in steps:
+        if step.preprocessing_action != "handle_outliers":
+            continue
+
+        method = step.method.strip().lower()
+        low_p = step.winsorize_lower_percentile if step.winsorize_lower_percentile is not None else 0.01
+        high_p = step.winsorize_upper_percentile if step.winsorize_upper_percentile is not None else 0.99
+
+        for col in step.columns_affected or []:
+            if col in outlier_bounds_map or col in skipped:
+                continue  
+
+            if method not in SUPPORTED_OUTLIER_METHODS:
+                skipped[col] = f"unsupported method '{step.method}', supported: {sorted(SUPPORTED_OUTLIER_METHODS)}"
+                continue
+
+            if col not in X_train.columns:
+                skipped[col] = "column not found in X_train (dropped earlier?)"
+                continue
+
+            if semantic_type.get(col) not in OUTLIER_TYPES:
+                skipped[col] = f"semantic type is '{semantic_type.get(col, 'unknown')}', only numeric_continuous / numeric_discrete are handled"
+                continue
+
+            if not pd.api.types.is_numeric_dtype(X_train[col]) or pd.api.types.is_bool_dtype(X_train[col]):
+                skipped[col] = f"dtype is {X_train[col].dtype}, not a numeric column"
+                continue
+
+            series = X_train[col].astype("float64")
+            non_null = series.dropna()               
+
+            if non_null.nunique() < 2:
+                skipped[col] = "constant (or all-missing) in train, nothing to cap"
+                continue
+
+            if percentage_of_outliers(non_null) == 0.0:
+                skipped[col] = "no outliers detected in train"
+                continue
+
+            
+            if method == "clip":
+                lower, upper, rule = compute_outlier_bounds(non_null)
+                if lower is None:
+                    skipped[col] = f"could not define bounds with rule '{rule}' (zero spread in train)"
+                    continue
+            else:  
+                if not (0 <= low_p < high_p <= 1):
+                    skipped[col] = f"invalid winsorize percentiles: lower={low_p}, upper={high_p}"
+                    continue
+                lower, upper = float(non_null.quantile(low_p)), float(non_null.quantile(high_p))
+                rule = f"percentile_{low_p}_{high_p}"
+                if lower == upper:
+                    skipped[col] = "winsorize bounds are identical, capping would flatten the column"
+                    continue
+
+            n_clipped = int(((non_null < lower) | (non_null > upper)).sum())
+            X_train[col] = series.clip(lower=lower, upper=upper)  
+
+            outlier_bounds_map[col] = {
+                "method": method,
+                "rule": rule,
+                "lower": float(lower),
+                "upper": float(upper),
+            }
+            report.append({
+                "column": col,
+                "method": method,
+                "rule": rule,
+                "lower": round(float(lower), 4),
+                "upper": round(float(upper), 4),
+                "n_values_capped_train": n_clipped,
+                "pct_values_capped_train": round(100 * n_clipped / len(non_null), 2),
+            })
+
+    return {
+        "X_train": X_train,
+        "outlier_bounds_map": outlier_bounds_map,
+        "handled_outliers_report": report,
+        "skipped_handle_outliers": skipped,
+    }
+
+
+SUPPORTED_TEXT_METHODS = {"tfidf", "bow"}
+
+#********************************************************************TEXT VECTORIZATION**********************************************************************
+
+def convert_text_to_vectors(state: State) -> dict:
+    X_train: pd.DataFrame = state["X_train"].copy()
+
+    plan = state.get("plan")
+    steps = plan.preprocessing_steps if plan else []
+
+    registry = state.get("column_registry")
+    semantic_type = {c.name: c.semantic_type for c in registry.columns} if registry else {}
+
+    text_vectorizer_map: dict[str, dict] = {}   
+    report, skipped = [], {}
+
+    for step in steps:
+        if step.preprocessing_action != "convert_text_to_vectors":
+            continue
+
+        method = step.method.strip().lower()
+        max_features = step.text_max_features or 500
+        ngram_min = step.text_ngram_min or 1
+        ngram_max = step.text_ngram_max or ngram_min
+        min_df = step.text_min_df or 2
+        stop_words = "english" if step.text_stop_words_english else None
+
+        param_error = None
+        if method not in SUPPORTED_TEXT_METHODS:
+            param_error = f"unsupported method '{step.method}', supported: {sorted(SUPPORTED_TEXT_METHODS)}"
+        elif not (1 <= ngram_min <= ngram_max <= 3):
+            param_error = f"invalid ngram range: ({ngram_min}, {ngram_max}), must satisfy 1 <= min <= max <= 3"
+        elif max_features < 1 or min_df < 1:
+            param_error = f"invalid settings: max_features={max_features}, min_df={min_df}"
+
+        for col in step.columns_affected or []:
+            if col in text_vectorizer_map or col in skipped:
+                continue 
+
+            if param_error:
+                skipped[col] = param_error
+                continue
+
+            if col not in X_train.columns:
+                skipped[col] = "column not found in X_train (dropped earlier?)"
+                continue
+
+            if semantic_type.get(col) != "text":
+                skipped[col] = f"semantic type is '{semantic_type.get(col, 'unknown')}', only 'text' columns are vectorized"
+                continue
+
+            if pd.api.types.is_numeric_dtype(X_train[col]) or pd.api.types.is_bool_dtype(X_train[col]):
+                skipped[col] = f"dtype is {X_train[col].dtype}, not a text column"
+                continue
+
+            non_null = X_train[col].dropna().astype(str)
+            if non_null.str.strip().eq("").all():
+                skipped[col] = "no text in train (empty or all missing)"
+                continue
+
+            vectorizer_cls = TfidfVectorizer if method == "tfidf" else CountVectorizer
+            vectorizer = vectorizer_cls(
+                max_features=max_features,
+                ngram_range=(ngram_min, ngram_max),
+                min_df=min_df,
+                stop_words=stop_words,
+                lowercase=True,
+                dtype=np.float32,
+            )
+
+            try:
+                vectorizer.fit(non_null)
+            except ValueError as e:
+                skipped[col] = f"vectorizer could not be fitted: {e}"
+                continue
+
+            matrix = vectorizer.transform(X_train[col].fillna("").astype(str))
+
+            prefix = "tfidf" if method == "tfidf" else "bow"
+            feature_names = [f"{col}_{prefix}_{i}" for i in range(matrix.shape[1])]
+            if any(name in X_train.columns for name in feature_names):
+                skipped[col] = f"output column names like '{feature_names[0]}' already exist"
+                continue
+
+            vec_df = pd.DataFrame(matrix.toarray(), index=X_train.index, columns=feature_names)
+            X_train = pd.concat([X_train.drop(columns=[col]), vec_df], axis=1)
+
+            text_vectorizer_map[col] = {
+                "method": method,
+                "vectorizer": vectorizer,
+                "feature_names": feature_names,
+                "terms": vectorizer.get_feature_names_out().tolist(),
+            }
+            report.append({
+                "column": col,
+                "method": method,
+                "n_features": int(matrix.shape[1]),
+                "ngram_range": (ngram_min, ngram_max),
+                "min_df": min_df,
+                "stop_words": stop_words,
+                "pct_empty_vectors_train": round(100 * float((matrix.getnnz(axis=1) == 0).mean()), 2),
+            })
+
+    return {
+        "X_train": X_train,
+        "text_vectorizer_map": text_vectorizer_map,
+        "vectorized_text_report": report,
+        "skipped_convert_text": skipped,
+    }
+
+#********************************************************************FEATURE ENGINEERING**********************************************************************
+
+from agent.profile import ColumnInfo, ColumnRegistry 
+
+try:
+    from pandas.tseries.api import guess_datetime_format
+except ImportError:
+    guess_datetime_format = None
+
+CYCLICAL_PERIODS = {"quarter": 4, "month": 12, "dayofweek": 7, "dayofyear": 366, "hour": 24}
+
+NUMERIC = {"numeric_continuous", "numeric_discrete"}
+ARITHMETIC = NUMERIC | {"binary"}
+CATEGORICAL = {"categorical_nominal", "categorical_ordinal", "binary"}
+
+SOURCE_RULES = {
+    "ratio_of_two_columns":          (2, 2,    [ARITHMETIC]),
+    "difference_of_two_columns":     (2, 2,    [ARITHMETIC]),
+    "interaction_of_columns":        (2, 3,    [ARITHMETIC]),
+    "polynomial_term":               (1, 1,    [NUMERIC]),
+    "group_aggregate":               (2, 2,    [CATEGORICAL, NUMERIC]),   # [group, value]
+    "datetime_component":            (1, 1,    [{"datetime"}]),
+    "cyclical_encoding_of_datetime": (1, 1,    [{"datetime"}]),
+    "binning_numeric_column":        (1, 1,    [NUMERIC]),
+    "category_count_or_frequency":   (1, 1,    [CATEGORICAL]),
+    "text_statistic":                (1, 1,    [{"text"}]),
+    "log_transformed_copy":          (1, 1,    [NUMERIC]),
+    "missing_value_count_per_row":   (1, None, [None]),
+}
+LEARNED_TYPES = {"group_aggregate", "binning_numeric_column", "category_count_or_frequency"}
+
+
+def apply_engineered_feature(df: pd.DataFrame, spec: dict) -> pd.DataFrame:
+    ft, src, name = spec["feature_type"], spec["source_columns"], spec["new_feature_name"]
+    p, learned = spec["params"], spec["learned"]
+    num = lambda c: pd.to_numeric(df[c], errors="coerce").astype("float64")
+    out = {}
+
+    with np.errstate(all="ignore"):
+        if ft == "ratio_of_two_columns":
+            out[name] = num(src[0]) / num(src[1])
+
+        elif ft == "difference_of_two_columns":
+            out[name] = num(src[0]) - num(src[1])
+
+        elif ft == "interaction_of_columns":
+            product = num(src[0])
+            for c in src[1:]:
+                product = product * num(c)
+            out[name] = product
+
+        elif ft == "polynomial_term":
+            out[name] = num(src[0]) ** p["degree"]
+
+        elif ft == "log_transformed_copy":
+            out[name] = np.log1p(num(src[0]))
+
+        elif ft == "group_aggregate":
+            group = df[src[0]].astype("object")
+            out[name] = group.map(learned["mapping"]).astype("float64").fillna(learned["fallback"])
+
+        elif ft in ("datetime_component", "cyclical_encoding_of_datetime"):
+            dt = pd.to_datetime(df[src[0]], format=learned.get("datetime_format"), errors="coerce")
+            comp = p["datetime_component"]
+            if comp == "is_weekend":
+                vals = (dt.dt.dayofweek >= 5).astype("float64").where(dt.notna())
+            else:
+                vals = getattr(dt.dt, comp).astype("float64")
+            if ft == "datetime_component":
+                out[name] = vals
+            else:
+                angle = 2 * np.pi * vals / CYCLICAL_PERIODS[comp]
+                out[f"{name}_sin"] = np.sin(angle)
+                out[f"{name}_cos"] = np.cos(angle)
+
+        elif ft == "binning_numeric_column":
+            out[name] = pd.cut(
+                num(src[0]), bins=[-np.inf, *learned["edges"], np.inf], labels=False
+            ).astype("float64")
+
+        elif ft == "category_count_or_frequency":
+            s = df[src[0]].astype("object")
+            vals = s.map(learned["mapping"]).astype("float64")
+            out[name] = vals.where(s.isna(), vals.fillna(0.0))   
+
+        elif ft == "text_statistic":
+            missing = df[src[0]].isna()
+            txt = df[src[0]].astype("object").fillna("").astype(str)
+            n_chars = txt.str.len()
+            n_words = txt.str.split().str.len()
+            stat = p["text_statistic"]
+            if stat == "char_count":
+                vals = n_chars
+            elif stat == "word_count":
+                vals = n_words
+            elif stat == "avg_word_length":
+                vals = txt.str.replace(r"\s+", "", regex=True).str.len() / n_words.replace(0, np.nan)
+            elif stat == "digit_count":
+                vals = txt.str.count(r"\d")
+            else:  # uppercase_ratio
+                vals = txt.str.count(r"[A-Z]") / n_chars.replace(0, np.nan)
+            out[name] = vals.astype("float64").where(~missing)
+
+        elif ft == "missing_value_count_per_row":
+            out[name] = df[src].isnull().sum(axis=1).astype("float64")
+
+    return pd.DataFrame(out, index=df.index).replace([np.inf, -np.inf], np.nan)
+
+
+def feature_engineering(state: State) -> dict:
+    X_train: pd.DataFrame = state["X_train"].copy()
+
+    plan = state.get("plan")
+    steps = plan.feature_engineering_steps if plan else []
+
+    registry = state.get("column_registry")
+    semantic_type = {c.name: c.semantic_type for c in registry.columns} if registry else {}
+    new_registry_entries: list = []
+
+    engineered_feature_map: dict[str, dict] = {} 
+    report, skipped = [], {}
+
+    for step in steps:
+        name, ft = step.new_feature_name, step.feature_type
+        src = list(step.source_columns or [])
+
+        if name in engineered_feature_map or name in skipped:
+            continue  # first step for a name wins
+
+        if not name.isidentifier():
+            skipped[name] = "name must be letters, digits and underscores only, so models like XGBoost accept it"
+            continue
+
+        if step.leakage_risk == "high":
+            skipped[name] = "planner marked leakage_risk=high"
+            continue
+
+        out_names = [f"{name}_sin", f"{name}_cos"] if ft == "cyclical_encoding_of_datetime" else [name]
+        clash = [c for c in out_names if c in X_train.columns]
+        if clash:
+            skipped[name] = f"output column(s) already exist: {clash}"
+            continue
+
+        min_n, max_n, type_sets = SOURCE_RULES[ft]
+        if len(src) < min_n or (max_n is not None and len(src) > max_n):
+            skipped[name] = f"{ft} needs {min_n}" + (f" to {max_n}" if max_n != min_n else "") + f" source columns, got {len(src)}"
+            continue
+        if len(set(src)) != len(src):
+            skipped[name] = "duplicate source columns"
+            continue
+        absent = [c for c in src if c not in X_train.columns]
+        if absent:
+            skipped[name] = f"source column(s) not found in X_train (dropped earlier?): {absent}"
+            continue
+
+        bad = None
+        for i, c in enumerate(src):
+            allowed = type_sets[min(i, len(type_sets) - 1)]
+            if allowed is not None and semantic_type.get(c) not in allowed:
+                bad = f"'{c}' has semantic type '{semantic_type.get(c, 'unknown')}', {ft} needs one of {sorted(allowed)}"
+                break
+        if bad:
+            skipped[name] = bad
+            continue
+
+        params, error = {}, None
+        if ft == "polynomial_term":
+            params["degree"] = step.polynomial_degree or 2
+            if params["degree"] not in (2, 3):
+                error = f"polynomial_degree must be 2 or 3, got {params['degree']}"
+        elif ft in ("datetime_component", "cyclical_encoding_of_datetime"):
+            comp = step.datetime_component
+            params["datetime_component"] = comp
+            if comp is None:
+                error = "datetime_component is required for this feature type"
+            elif ft == "cyclical_encoding_of_datetime" and comp not in CYCLICAL_PERIODS:
+                error = f"'{comp}' is not cyclical, use one of {sorted(CYCLICAL_PERIODS)}"
+        elif ft == "text_statistic":
+            params["text_statistic"] = step.text_statistic or "word_count"
+        elif ft == "group_aggregate":
+            params["aggregate_function"] = step.aggregate_function or "mean"
+        elif ft == "binning_numeric_column":
+            params["n_bins"] = step.n_bins or 5
+            params["strategy"] = step.binning_strategy or "quantile"
+            if not 2 <= params["n_bins"] <= 20:
+                error = f"n_bins must be between 2 and 20, got {params['n_bins']}"
+        elif ft == "category_count_or_frequency":
+            params["frequency_mode"] = step.frequency_mode or "frequency"
+        if error:
+            skipped[name] = error
+            continue
+
+        learned: dict = {}
+
+        if ft == "group_aggregate":
+            group_col, value_col = src
+            func = params["aggregate_function"]
+            values = pd.to_numeric(X_train[value_col], errors="coerce")
+            groups = X_train[group_col].astype("object")
+            if groups.nunique() > 0.5 * groups.notna().sum():
+                skipped[name] = "group column has too many unique values (groups of ~1 row), the aggregate would just echo each row's own value"
+                continue
+            fallback = values.agg(func)
+            if pd.isna(fallback):
+                skipped[name] = "value column has no usable numbers in train"
+                continue
+            learned = {
+                "mapping": values.groupby(groups).agg(func).dropna().to_dict(),
+                "fallback": float(fallback),  
+            }
+
+        elif ft == "binning_numeric_column":
+            x = pd.to_numeric(X_train[src[0]], errors="coerce").dropna()
+            if x.nunique() < 2:
+                skipped[name] = "constant (or all-missing) in train, nothing to bin"
+                continue
+            if params["strategy"] == "quantile":
+                edges = x.quantile(np.linspace(0, 1, params["n_bins"] + 1)[1:-1]).to_numpy()
+            else:
+                edges = np.linspace(x.min(), x.max(), params["n_bins"] + 1)[1:-1]
+            edges = np.unique(edges)
+            if edges.size == 0:
+                skipped[name] = "could not compute bin edges"
+                continue
+            learned = {"edges": [float(e) for e in edges]}
+
+        elif ft == "category_count_or_frequency":
+            counts = X_train[src[0]].astype("object").value_counts(dropna=True)
+            if counts.empty:
+                skipped[name] = "column is entirely missing in train"
+                continue
+            table = counts / counts.sum() if params["frequency_mode"] == "frequency" else counts
+            learned = {"mapping": table.astype("float64").to_dict()}
+
+        elif ft in ("datetime_component", "cyclical_encoding_of_datetime"):
+            col = X_train[src[0]]
+            fmt = None
+            if not pd.api.types.is_datetime64_any_dtype(col):
+                if pd.api.types.is_numeric_dtype(col):
+                    skipped[name] = f"dtype is {col.dtype}, not a date/time column"
+                    continue
+                first = col.dropna()
+                if guess_datetime_format is not None and not first.empty:
+                    try:
+                        fmt = guess_datetime_format(str(first.iloc[0]))   
+                    except Exception:
+                        fmt = None
+            learned = {"datetime_format": fmt}
+
+        spec = {
+            "feature_type": ft,
+            "source_columns": src,
+            "new_feature_name": name,
+            "params": params,
+            "learned": learned,
+        }
+
+        new_cols = apply_engineered_feature(X_train, spec)
+
+        if new_cols.isna().all().any():
+            skipped[name] = "all values missing in train (source column not numeric / not parsable?)"
+            continue
+        if (new_cols.nunique(dropna=True) < 2).all():
+            skipped[name] = ("constant in train, adds no information "
+                             "(for missing_value_count_per_row this also happens if imputation already ran)")
+            continue
+
+        X_train = pd.concat([X_train, new_cols], axis=1)
+        engineered_feature_map[name] = {**spec, "output_columns": out_names}
+
+        is_discrete = (
+            ft in {"datetime_component", "binning_numeric_column", "missing_value_count_per_row"}
+            or (ft == "category_count_or_frequency" and params["frequency_mode"] == "count")
+            or (ft == "text_statistic" and params["text_statistic"] in {"char_count", "word_count", "digit_count"})
+        )
+        sem = "numeric_discrete" if is_discrete else "numeric_continuous"
+        for c in out_names:
+            semantic_type[c] = sem
+            new_registry_entries.append(ColumnInfo(
+                name=c, semantic_type=sem, role="feature", suggested_encoding="none",
+                confidence=1.0, reason=f"engineered by feature_engineering: {step.formula_description}",
+            ))
+
+        report.append({
+            "feature": name,
+            "feature_type": ft,
+            "output_columns": out_names,
+            "fitted_on_train": ft in LEARNED_TYPES,
+            "pct_missing_train": round(100 * float(new_cols.isna().mean().mean()), 2),
+        })
+
+    result = {
+        "X_train": X_train,
+        "engineered_feature_map": engineered_feature_map,
+        "engineered_features_report": report,
+        "skipped_feature_engineering": skipped,
+    }
+    if registry and new_registry_entries:
+        result["column_registry"] = ColumnRegistry(columns=[*registry.columns, *new_registry_entries])
+    return result
 
 

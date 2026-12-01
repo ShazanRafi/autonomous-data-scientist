@@ -38,7 +38,15 @@ class State(TypedDict):
     numeric_transformer_map: dict
     transformed_numeric_report: List[dict]
     skipped_transformed_numeric: dict
-
+    outlier_bounds_map: dict
+    handled_outliers_report: List[dict]
+    skipped_handle_outliers: dict
+    text_vectorizer_map: dict
+    vectorized_text_report: List[dict]
+    skipped_converted_text: dict
+    engineered_feature_map: dict
+    engineered_features_report: List[dict]
+    skipped_feature_engineering: dict
 
 
     

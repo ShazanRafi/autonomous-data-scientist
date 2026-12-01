@@ -35,6 +35,19 @@ class DataSplitPlan(BaseModel):
     special_column_name: Optional[str] = None
 
 
+class ColumnSemanticType(BaseModel):
+    column_name: str
+    semantic_type: Literal["numeric_continuous", "numeric_discrete", "categorical_nominal", "categorical_ordinal","binary", "text", "id", "datetime", "constant",]
+
+class ColumnSplitRule(BaseModel):
+    source_column: str
+    separator: str = Field(
+        description="Exact LITERAL separator (not a regex). Parts are stripped afterwards, so use ',' not ', '."
+    )
+    new_column_names: list[str] = Field(
+        description="snake_case names, one per part, in order. Must not already exist in the profile."
+    )
+
 class CleaningStep(BaseModel):
     step_number: int
     cleaning_action: Literal[
@@ -136,7 +149,7 @@ class CleaningStep(BaseModel):
  
  
 def cleaning_step_to_function_kwargs(step: CleaningStep) -> dict:
-    """Turns a planned step into the keyword arguments of its helper function (the DataFrame is passed separately)."""
+    
     action = step.cleaning_action
  
     if action == "replace_fake_missing_values_with_nan":
@@ -192,6 +205,45 @@ class PreprocessingStep(BaseModel):
     problem_found_in_profile: str
     why_this_is_needed: str
 
+    rare_category_min_frequency: Optional[float] = Field(
+        default=None,
+        description="Only for group_rare_categories. Fraction between 0 and 1. Categories whose share of "
+                    "non-missing training rows is below this are merged. e.g. 0.01"
+    )
+    rare_category_label: Optional[str] = Field(
+        default=None,
+        description="Only for group_rare_categories. Name of the merged category, e.g. 'Other'"
+    )
+
+    winsorize_lower_percentile: Optional[float] = Field(
+        default=None,
+        description="Only for method 'winsorize'. Fraction between 0 and 1, e.g. 0.01"
+    )
+    winsorize_upper_percentile: Optional[float] = Field(
+        default=None,
+        description="Only for method 'winsorize'. Fraction between 0 and 1, e.g. 0.99"
+    )
+
+    text_max_features: Optional[int] = Field(
+        default=None,
+        description="Only for convert_text_to_vectors. Max vocabulary size, e.g. 500. Keep it small, "
+                    "the output is turned into dense columns."
+    )
+    text_ngram_min: Optional[int] = Field(
+        default=None, description="Only for convert_text_to_vectors. Smallest n-gram size, usually 1"
+    )
+    text_ngram_max: Optional[int] = Field(
+        default=None, description="Only for convert_text_to_vectors. Largest n-gram size, 1 to 3, usually 1 or 2"
+    )
+    text_min_df: Optional[int] = Field(
+        default=None,
+        description="Only for convert_text_to_vectors. A term must appear in at least this many training "
+                    "documents to be kept, e.g. 2"
+    )
+    text_stop_words_english: Optional[bool] = Field(
+        default=None, description="Only for convert_text_to_vectors. True to remove English stop words"
+    )
+
 class FeatureEngineeringStep(BaseModel):
     new_feature_name: str
     feature_type: Literal[
@@ -200,13 +252,37 @@ class FeatureEngineeringStep(BaseModel):
         "binning_numeric_column", "category_count_or_frequency", "text_statistic",
         "log_transformed_copy", "missing_value_count_per_row",
     ]
-    source_columns: list[str]
-    formula_description: str = Field(description="Plain-language formula, e.g. 'monthly_income / household_size'")
+    source_columns: list[str] = Field(
+        description="Order matters. ratio_of_two_columns: [numerator, denominator]. "
+                    "difference_of_two_columns: [a, b] computes a - b. "
+                    "group_aggregate: [group_column, value_column]."
+    )
+    formula_description: str = Field(description="Documentation only, never parsed")
     why_this_feature_is_useful: str
     leakage_risk: Literal["low", "medium", "high"]
     must_be_learned_from_training_data_only: bool = Field(
         description="True if it learns anything from data (group aggregates, bin edges, frequencies)"
     )
+    
+    polynomial_degree: Optional[int] = Field(
+        default=None, description="Only for polynomial_term. 2 or 3, default 2")
+    datetime_component: Optional[Literal[
+        "year", "quarter", "month", "day", "dayofweek", "dayofyear", "hour", "is_weekend"
+    ]] = Field(
+        default=None,
+        description="Only for datetime_component and cyclical_encoding_of_datetime. "
+                    "For cyclical it must be one of: quarter, month, dayofweek, dayofyear, hour")
+    aggregate_function: Optional[Literal["mean", "median", "std", "min", "max"]] = Field(
+        default=None, description="Only for group_aggregate, default mean")
+    n_bins: Optional[int] = Field(
+        default=None, description="Only for binning_numeric_column. 2 to 20, default 5")
+    binning_strategy: Optional[Literal["quantile", "uniform"]] = Field(
+        default=None, description="Only for binning_numeric_column, default quantile")
+    frequency_mode: Optional[Literal["count", "frequency"]] = Field(
+        default=None, description="Only for category_count_or_frequency, default frequency")
+    text_statistic: Optional[Literal[
+        "char_count", "word_count", "avg_word_length", "digit_count", "uppercase_ratio"
+    ]] = Field(default=None, description="Only for text_statistic, default word_count")
  
  
 class FeatureSelectionPlan(BaseModel):
