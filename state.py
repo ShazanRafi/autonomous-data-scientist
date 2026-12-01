@@ -47,6 +47,8 @@ class State(TypedDict):
     engineered_feature_map: dict
     engineered_features_report: List[dict]
     skipped_feature_engineering: dict
-
+    feature_selection_map: dict
+    feature_selection_report: List[dict]
+    skipped_feature_selection: dict
 
     

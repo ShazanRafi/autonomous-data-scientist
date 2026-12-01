@@ -263,7 +263,7 @@ class FeatureEngineeringStep(BaseModel):
     must_be_learned_from_training_data_only: bool = Field(
         description="True if it learns anything from data (group aggregates, bin edges, frequencies)"
     )
-    
+
     polynomial_degree: Optional[int] = Field(
         default=None, description="Only for polynomial_term. 2 or 3, default 2")
     datetime_component: Optional[Literal[
@@ -297,6 +297,38 @@ class FeatureSelectionPlan(BaseModel):
     )
     must_run_inside_cross_validation: bool = True
     why_this_method: str
+    pre_filters: Optional[list[Literal[
+        "remove_near_constant_features", "remove_highly_correlated_features"
+    ]]] = Field(
+        default=None,
+        description="Label-free filters to run BEFORE selection_method. Leave empty if selection_method "
+                    "is itself one of these two."
+    )
+    task_type: Optional[Literal["classification", "regression"]] = Field(
+        default=None,
+        description="Needed by the supervised methods. If your TargetSpecification already has this, "
+                    "read it from there instead."
+    )
+    top_k_features: Optional[int] = Field(
+        default=None,
+        description="Ranking methods only (mutual_information, tree_importance, permutation_importance, "
+                    "recursive_feature_elimination). Number of features to KEEP, e.g. 30."
+    )
+    correlation_threshold: Optional[float] = Field(
+        default=None,
+        description="Only for remove_highly_correlated_features. Absolute Pearson correlation between "
+                    "0.5 and 1 (exclusive) above which one of a pair is dropped, e.g. 0.9"
+    )
+    near_constant_dominant_share: Optional[float] = Field(
+        default=None,
+        description="Only for remove_near_constant_features. A column is dropped if one value makes up "
+                    "at least this share of its non-missing rows, e.g. 0.995"
+    )
+    l1_C: Optional[float] = Field(
+        default=None,
+        description="Only for l1_regularization_selection on classification. Smaller C keeps fewer "
+                    "features, e.g. 0.1. Regression picks its own strength by cross-validation."
+    )
 
   
 ModelName = Literal[tuple(MODEL_REGISTRY.keys())]

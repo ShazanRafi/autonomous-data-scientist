@@ -10,6 +10,11 @@ from state import State
 import pandas as pd
 import re
 from sklearn.feature_extraction.text import TfidfVectorizer, CountVectorizer
+import math
+from sklearn.ensemble import RandomForestClassifier, RandomForestRegressor
+from sklearn.feature_selection import RFE, mutual_info_classif, mutual_info_regression
+from sklearn.inspection import permutation_importance
+from sklearn.linear_model import LassoCV, LogisticRegression
 
 def choosing_target_column(state: State) ->dict:
     pass
@@ -952,7 +957,7 @@ def feature_engineering(state: State) -> dict:
         src = list(step.source_columns or [])
 
         if name in engineered_feature_map or name in skipped:
-            continue  # first step for a name wins
+            continue  
 
         if not name.isidentifier():
             skipped[name] = "name must be letters, digits and underscores only, so models like XGBoost accept it"
@@ -1127,3 +1132,244 @@ def feature_engineering(state: State) -> dict:
     return result
 
 
+#********************************************************************FEATURE SELECTION**********************************************************************
+
+RANDOM_STATE = 42
+METHOD_ORDER = [
+    "remove_near_constant_features",
+    "remove_highly_correlated_features",
+    "mutual_information_ranking",
+    "l1_regularization_selection",
+    "tree_importance_ranking",
+    "permutation_importance_ranking",
+    "recursive_feature_elimination",
+]
+FILTER_METHODS = set(METHOD_ORDER[:2])   
+
+
+def feature_selection(state: State) -> dict:
+    X_train: pd.DataFrame = state["X_train"].copy()
+
+    plan = state.get("plan")
+    fs = plan.feature_selection if plan else None
+
+    methods: list[str] = []
+    if fs is not None:
+        methods = list(fs.pre_filters or [])
+        if fs.selection_method != "none":
+            methods.append(fs.selection_method)
+        methods = sorted(set(methods), key=METHOD_ORDER.index)
+
+    stages, skipped, dropped_all = [], {}, []
+
+    numeric_cols = X_train.select_dtypes(include=["number", "bool"]).columns.tolist()
+    non_numeric = [c for c in X_train.columns if c not in numeric_cols]
+    candidates = list(numeric_cols)
+
+    if not methods:
+        skipped["all"] = "no plan, or selection_method is 'none' and no pre_filters"
+        return {
+            "X_train": X_train,
+            "feature_selection_map": {
+                "kept_columns": list(X_train.columns),
+                "dropped_columns": [],
+                "non_numeric_columns_left_untouched": non_numeric,
+            },
+            "feature_selection_report": stages,
+            "skipped_feature_selection": skipped,
+        }
+
+    y_fit, y_problem, task = None, None, None
+    if any(m not in FILTER_METHODS for m in methods):
+        y = state.get("y_train")
+        if isinstance(y, pd.DataFrame):
+            y = y.iloc[:, 0] if y.shape[1] == 1 else None
+        elif y is not None and not isinstance(y, pd.Series):
+            arr = np.asarray(y).ravel()
+            y = pd.Series(arr, index=X_train.index) if arr.size == len(X_train) else None
+
+        if y is None:
+            y_problem = "y_train is missing, has several columns, or does not match X_train"
+        elif not y.index.equals(X_train.index):
+            y_problem = "y_train index does not match X_train index"
+        else:
+            y_valid = y[y.notna()]
+            task = fs.task_type
+            if task is None:
+                numeric_y = pd.api.types.is_numeric_dtype(y_valid) and not pd.api.types.is_bool_dtype(y_valid)
+                is_regression = numeric_y and (y_valid.nunique() > 20 or not np.all(np.mod(y_valid, 1) == 0))
+                task = "regression" if is_regression else "classification"
+
+            if task == "classification":
+                y_fit = pd.Series(pd.factorize(y_valid)[0], index=y_valid.index)
+                if y_fit.nunique() < 2:
+                    y_fit, y_problem = None, "target has fewer than 2 classes in train"
+            else:
+                y_num = pd.to_numeric(y_valid, errors="coerce")
+                if y_num.isna().any():
+                    y_problem = "task_type is regression but the target is not numeric"
+                else:
+                    y_fit = y_num.astype("float64")
+
+    for method in methods:
+        n_before = len(candidates)
+        drop, details, skip_reason = [], {}, None
+        supervised = method not in FILTER_METHODS
+
+        if n_before < 2:
+            skipped[method] = "fewer than 2 numeric feature columns left"
+            continue
+
+        try:
+            if method == "remove_near_constant_features":
+                share = fs.near_constant_dominant_share or 0.995
+                if not 0.5 <= share <= 1.0:
+                    skip_reason = f"near_constant_dominant_share must be between 0.5 and 1, got {share}"
+                else:
+                    for c in candidates:
+                        top = X_train[c].value_counts(normalize=True, dropna=True)
+                        if top.empty or top.iloc[0] >= share:
+                            drop.append(c)
+                    details = {"dominant_share_threshold": share}
+
+            elif method == "remove_highly_correlated_features":
+                thr = fs.correlation_threshold or 0.9
+                if not 0.5 <= thr < 1.0:
+                    skip_reason = f"correlation_threshold must be in [0.5, 1), got {thr}"
+                else:
+                    corr = X_train[candidates].astype("float64").corr().abs().fillna(0.0)
+                    corr = corr.where(~np.eye(len(corr), dtype=bool), 0.0)
+                    alive, pairs = list(candidates), []
+                    while len(alive) > 1:
+                        sub = corr.loc[alive, alive]
+                        i, j = np.unravel_index(np.argmax(sub.to_numpy()), sub.shape)
+                        if sub.iat[i, j] <= thr:
+                            break
+                        a, b = alive[i], alive[j]
+                        victim, partner = (a, b) if sub[a].mean() >= sub[b].mean() else (b, a)
+                        pairs.append({"dropped": victim, "partner": partner, "abs_corr": round(float(sub.iat[i, j]), 4)})
+                        alive.remove(victim)
+                    drop = [c for c in candidates if c not in alive]
+                    details = {"correlation_threshold": thr, "pairs": pairs}
+
+            else:  
+                if y_fit is None:
+                    skip_reason = f"supervised method needs a usable target: {y_problem}"
+                else:
+                    is_clf = task == "classification"
+                    Xs = X_train.loc[y_fit.index, candidates].astype("float64")
+                    Xs = Xs.fillna(Xs.median()).fillna(0.0)
+                    k = max(1, min(fs.top_k_features or max(5, math.ceil(n_before / 2)), n_before))
+                    keep, scores, ascending, score_name = [], None, False, ""
+
+                    if method == "mutual_information_ranking":
+                        discrete = np.array([
+                            Xs[c].nunique() <= 10 and bool(np.all(np.mod(Xs[c], 1) == 0)) for c in candidates
+                        ])
+                        mi = mutual_info_classif if is_clf else mutual_info_regression
+                        scores = pd.Series(
+                            mi(Xs, y_fit, discrete_features=discrete, random_state=RANDOM_STATE), index=candidates
+                        )
+                        keep = scores.sort_values(ascending=False).head(k).index.tolist()
+                        score_name = "mutual_information"
+
+                    elif method == "l1_regularization_selection":
+                        Z = StandardScaler().fit_transform(Xs)  
+                        if is_clf:
+                            C = fs.l1_C or 0.1
+                            model = LogisticRegression(
+                                penalty="l1", solver="saga", C=C, max_iter=5000, random_state=RANDOM_STATE
+                            ).fit(Z, y_fit)
+                            coefs = np.abs(model.coef_).max(axis=0)  
+                            details["l1_C"] = C
+                        else:
+                            model = LassoCV(cv=5, random_state=RANDOM_STATE, max_iter=10000).fit(Z, y_fit)
+                            coefs = np.abs(model.coef_)
+                            details["lasso_alpha"] = float(model.alpha_)
+                        scores = pd.Series(coefs, index=candidates)
+                        keep = scores[scores > 1e-8].index.tolist()
+                        score_name = "abs_coefficient"
+
+                    elif method == "tree_importance_ranking":
+                        RF = RandomForestClassifier if is_clf else RandomForestRegressor
+                        model = RF(n_estimators=200, random_state=RANDOM_STATE, n_jobs=-1).fit(Xs, y_fit)
+                        scores = pd.Series(model.feature_importances_, index=candidates)
+                        keep = scores.sort_values(ascending=False).head(k).index.tolist()
+                        score_name = "impurity_importance"
+
+                    elif method == "permutation_importance_ranking":
+                        RF = RandomForestClassifier if is_clf else RandomForestRegressor
+                        strat = y_fit if (is_clf and y_fit.value_counts().min() >= 2) else None
+                        # inner split of X_train only: fit on one part, permute on the other
+                        X_a, X_b, y_a, y_b = train_test_split(
+                            Xs, y_fit, test_size=0.25, random_state=RANDOM_STATE, stratify=strat
+                        )
+                        model = RF(n_estimators=200, random_state=RANDOM_STATE, n_jobs=-1).fit(X_a, y_a)
+                        pi = permutation_importance(model, X_b, y_b, n_repeats=5, random_state=RANDOM_STATE, n_jobs=-1)
+                        scores = pd.Series(pi.importances_mean, index=candidates)
+                        keep = scores[scores > 0].sort_values(ascending=False).head(k).index.tolist()
+                        score_name = "permutation_importance_mean"
+
+                    else:  # recursive_feature_elimination
+                        RF = RandomForestClassifier if is_clf else RandomForestRegressor
+                        rfe = RFE(
+                            estimator=RF(n_estimators=100, random_state=RANDOM_STATE, n_jobs=-1),
+                            n_features_to_select=k,
+                            step=max(1, math.ceil(0.1 * n_before)),
+                        ).fit(Xs, y_fit)
+                        scores = pd.Series(rfe.ranking_, index=candidates)
+                        keep = [c for c, s in zip(candidates, rfe.support_) if s]
+                        ascending, score_name = True, "rfe_ranking (1 = kept)"
+
+                    if not keep:
+                        skip_reason = f"{method} kept no features (all scores zero), column set left unchanged"
+                    else:
+                        drop = [c for c in candidates if c not in keep]
+                        details.update({
+                            "score_name": score_name,
+                            "top_scores": {
+                                c: round(float(v), 5)
+                                for c, v in scores.sort_values(ascending=ascending).head(20).items()
+                            },
+                        })
+        except Exception as e:
+            skip_reason = f"{method} failed: {type(e).__name__}: {e}"
+
+        if skip_reason:
+            skipped[method] = skip_reason
+            continue
+        if not drop:
+            skipped[method] = "nothing to drop"
+            continue
+        if len(drop) >= n_before:
+            skipped[method] = "would drop every feature, column set left unchanged"
+            continue
+
+        X_train = X_train.drop(columns=drop)
+        candidates = [c for c in candidates if c not in drop]
+        dropped_all.extend(drop)
+
+        stage = {
+            "method": method,
+            "supervised": supervised,
+            "n_before": n_before,
+            "n_after": len(candidates),
+            "dropped": drop,
+            **details,
+        }
+        if supervised:
+            stage["task_type"] = task
+            stage["task_type_inferred"] = fs.task_type is None
+            stage["plan_requires_cv_wrapping"] = bool(fs.must_run_inside_cross_validation)
+        stages.append(stage)
+
+    return {
+        "X_train": X_train,
+        "feature_selection_map": {
+            "kept_columns": list(X_train.columns),
+            "dropped_columns": dropped_all,
+            "non_numeric_columns_left_untouched": non_numeric,
+        },
+        "feature_selection_report": stages,
+        "skipped_feature_selection": skipped,
+    }
