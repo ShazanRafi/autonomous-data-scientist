@@ -13,9 +13,17 @@ class State(TypedDict):
     scaling_report: List[dict]
     target_column: str
     task_type: Literal["binary_classification", "multiclass_classification", "regression"]
-    workflow_status: Literal["awaiting_clarification", "preprocessing_complete"]
+    workflow_status: Literal[
+        "awaiting_clarification",
+        "preprocessing_review_required",
+        "preprocessing_complete",
+        "preprocessing_complete_with_warnings",
+        "preprocessing_stopped_for_plan_revision",
+    ]
     clarification_question: str
     clarification_rounds: int
+    preprocessing_agent_review: dict
+    preprocessing_human_decision: str
     X_train: pd.DataFrame
     X_test: pd.DataFrame
     y_train: pd.Series
@@ -40,6 +48,7 @@ class State(TypedDict):
     skipped_missing_indicator_columns: dict
     rare_category_map: dict
     grouped_rare_categories_report: List[dict]
+    skipped_group_rare_categories: dict
     skipped_grouped_rare_category_columns: dict
     input_columns_after_dropping: List[str]
     dropped_columns: dict

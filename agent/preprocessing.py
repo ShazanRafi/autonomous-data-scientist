@@ -1,12 +1,17 @@
 from agent.planner import cleaning_step_to_function_kwargs
-from llm import gemini_llm
 from sklearn.model_selection import GroupShuffleSplit, train_test_split as sklearn_train_test_split
-from sklearn.preprocessing import StandardScaler, MinMaxScaler
+from sklearn.preprocessing import (
+    MaxAbsScaler,
+    MinMaxScaler,
+    PowerTransformer,
+    QuantileTransformer,
+    RobustScaler,
+    StandardScaler,
+)
 from sklearn.impute import SimpleImputer
 from registry import MODEL_REGISTRY
 from helping_function import percentage_of_outliers, compute_outlier_bounds
 from data_cleaning_functions import *
-from sklearn.preprocessing import StandardScaler, RobustScaler, MinMaxScaler, MaxAbsScaler, PowerTransformer, QuantileTransformer
 from state import State
 import pandas as pd
 import numpy as np
@@ -2048,9 +2053,6 @@ def feature_selection(state: State) -> dict:
         "skipped_feature_selection": skipped,
     }
 
-#********************************************************************PREPROCESSING NODE**********************************************************************
-
-
 def _validate_preprocessing_alignment(state: State, stage: str) -> None:
     X_train, X_test = state.get("X_train"), state.get("X_test")
     y_train, y_test = state.get("y_train"), state.get("y_test")
@@ -2069,6 +2071,42 @@ def _validate_preprocessing_alignment(state: State, stage: str) -> None:
         raise ValueError(f"{stage}: X_train and y_train indices are not aligned.")
     if not X_test.index.equals(y_test.index):
         raise ValueError(f"{stage}: X_test and y_test indices are not aligned.")
+
+
+def _run_feature_selection_stage(state: State) -> dict:
+    feature_selection_plan = state["plan"].feature_selection
+    has_requested_selection = (
+        feature_selection_plan.selection_method != "none"
+        or bool(feature_selection_plan.pre_filters)
+    )
+    if has_requested_selection and feature_selection_plan.must_run_inside_cross_validation:
+        kept_columns = list(state["X_train"].columns)
+        return {
+            "feature_selection_map": {
+                "kept_columns": kept_columns,
+                "dropped_columns": [],
+                "non_numeric_columns_left_untouched": [
+                    col for col in kept_columns
+                    if not pd.api.types.is_numeric_dtype(state["X_train"][col])
+                ],
+            },
+            "feature_selection_report": [],
+            "skipped_feature_selection": {
+                "all": (
+                    "deferred: the plan requires feature selection to be fitted inside "
+                    "cross-validation, which this standalone preprocessing node cannot do"
+                )
+            },
+            "feature_selection_status": "deferred_to_cross_validation",
+        }
+
+    updates = feature_selection(state)
+    kept_columns = updates["feature_selection_map"]["kept_columns"]
+    updates["X_test"] = state["X_test"][kept_columns]
+    updates["feature_selection_status"] = (
+        "executed" if has_requested_selection else "not_requested"
+    )
+    return updates
 
 
 def preprocessing_node(state: State) -> dict:
@@ -2130,15 +2168,18 @@ def preprocessing_node(state: State) -> dict:
     stages = [
         ("data_cleaning", data_cleaning),
         ("drop_columns", drop_columns),
-        ("feature_engineering", feature_engineering),
         ("missing_value_analysis", analyze_missing_values),
         ("missing_indicators", add_missing_indicator_column),
         ("imputation", impute_missing_values),
         ("rare_category_grouping", group_rare_categories),
         ("numeric_distribution_transforms", transform_numeric_distribution),
         ("outlier_handling", handle_outliers),
+        ("feature_engineering", feature_engineering),
         ("text_vectorization", convert_text_to_vectors),
         ("categorical_encoding", encode_categorical_columns),
+        ("feature_selection", _run_feature_selection_stage),
+        ("scaling", scale_numeric_columns),
+        ("target_label_encoding", encoder_for_target_column),
     ]
 
     for stage_name, stage_function in stages:
@@ -2148,71 +2189,17 @@ def preprocessing_node(state: State) -> dict:
         working_state.update(updates)
         result.update(updates)
         _validate_preprocessing_alignment(working_state, stage_name)
-        stage_reports.append({
+        stage_report = {
             "stage": stage_name,
             "rows_train": len(working_state["X_train"]),
             "rows_test": len(working_state["X_test"]),
             "features": len(working_state["X_train"].columns),
-        })
-
-    feature_selection_plan = plan.feature_selection
-    has_requested_selection = (
-        feature_selection_plan.selection_method != "none"
-        or bool(feature_selection_plan.pre_filters)
-    )
-    if has_requested_selection and feature_selection_plan.must_run_inside_cross_validation:
-        kept_columns = list(working_state["X_train"].columns)
-        updates = {
-            "feature_selection_map": {
-                "kept_columns": kept_columns,
-                "dropped_columns": [],
-                "non_numeric_columns_left_untouched": [
-                    col for col in kept_columns
-                    if not pd.api.types.is_numeric_dtype(working_state["X_train"][col])
-                ],
-            },
-            "feature_selection_report": [],
-            "skipped_feature_selection": {
-                "all": (
-                    "deferred: the plan requires feature selection to be fitted inside "
-                    "cross-validation, which this standalone preprocessing node cannot do"
-                )
-            },
         }
-        selection_status = "deferred_to_cross_validation"
-    else:
-        updates = feature_selection(working_state)
-        working_state.update(updates)
-        kept_columns = updates["feature_selection_map"]["kept_columns"]
-        working_state["X_test"] = working_state["X_test"][kept_columns]
-        updates["X_test"] = working_state["X_test"]
-        selection_status = "executed"
-    working_state.update(updates)
-    result.update(updates)
-    _validate_preprocessing_alignment(working_state, "feature_selection")
-    stage_reports.append({
-        "stage": "feature_selection",
-        "status": selection_status,
-        "rows_train": len(working_state["X_train"]),
-        "rows_test": len(working_state["X_test"]),
-        "features": len(working_state["X_train"].columns),
-    })
-
-    updates = scale_numeric_columns(working_state)
-    working_state.update(updates)
-    result.update(updates)
-    _validate_preprocessing_alignment(working_state, "scaling")
-    stage_reports.append({
-        "stage": "scaling",
-        "rows_train": len(working_state["X_train"]),
-        "rows_test": len(working_state["X_test"]),
-        "features": len(working_state["X_train"].columns),
-    })
-
-    updates = encoder_for_target_column(working_state)
-    working_state.update(updates)
-    result.update(updates)
-    _validate_preprocessing_alignment(working_state, "target encoding")
+        if "feature_selection_status" in updates:
+            stage_report["status"] = updates["feature_selection_status"]
+            result.pop("feature_selection_status", None)
+            working_state.pop("feature_selection_status", None)
+        stage_reports.append(stage_report)
 
     remaining_missing = {
         split_name: {
@@ -2228,6 +2215,15 @@ def preprocessing_node(state: State) -> dict:
     warnings = []
     if any(remaining_missing.values()):
         warnings.append("Some feature values remain missing after preprocessing.")
+    if plan.target.target_transformation != "none":
+        warnings.append(
+            "The plan requests a target transformation, but this preprocessing node "
+            "does not transform regression targets or inverse-transform predictions."
+        )
+    warnings.append(
+        "Fitted feature transformations are learned on all of X_train here; they must "
+        "be moved inside cross-validation folds before CV scores are treated as unbiased."
+    )
 
     result["preprocessing_node_report"] = {
         "selected_model": working_state["selected_model"],

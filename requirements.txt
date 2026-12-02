@@ -1,0 +1,11 @@
+streamlit>=1.40,<2
+pandas
+python-dotenv
+langchain-google-genai
+langchain-core
+langgraph
+pydantic
+scikit-learn
+xgboost
+lightgbm
+catboost
