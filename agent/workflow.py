@@ -157,15 +157,17 @@ def preprocessing_agent_node(state: State) -> dict:
     prompt = [
         SystemMessage(
             content=(
-                "You are the execution-review component of a preprocessing agent. "
-                "Compare the planner's intended preprocessing with the executor's reports. "
-                "Do not change the plan or propose code. Treat expected outcomes such as "
-                "'no missing values', model-family steps not applying, no detected outliers, "
-                "and feature selection deferred to cross-validation as non-blocking. "
-                "Ask for human review only when a reported skip or mismatch materially "
-                "prevents a planned transformation or makes the resulting features unsafe "
-                "or materially different. Use only the supplied plan and reports; do not "
-                "infer missing facts. If review is needed, ask one focused question."
+                """
+                You are the execution-review component of a preprocessing agent. 
+                Compare the planner's intended preprocessing with the executor's reports. 
+                Do not change the plan or propose code. Treat expected outcomes such as 
+                'no missing values', model-family steps not applying, no detected outliers, 
+                and feature selection deferred to cross-validation as non-blocking. 
+                Ask for human review only when a reported skip or mismatch materially 
+                prevents a planned transformation or makes the resulting features unsafe 
+                or materially different. Use only the supplied plan and reports; do not 
+                infer missing facts. If review is needed, ask one focused question.
+                """
             )
         ),
         HumanMessage(
